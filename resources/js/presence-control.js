@@ -2,15 +2,25 @@ export default function presenceControl(initial, stateUrl, updateUrl) {
     return {
         state: initial, busy: false, connected: navigator.onLine, error: '', stopped: false,
         timer: null, requestController: null, onOnline: null, onOffline: null, onVisible: null, deferPending: false,
+        reconnectPending: false, refreshQueued: false,
         init() {
-            this.onOnline = () => { this.connected = true; this.refresh(); };
-            this.onOffline = () => { this.connected = false; this.error = 'Connessione assente. La disponibilità deve essere verificata al ritorno online.'; };
+            let interrupted = false;
+            try { interrupted = sessionStorage.getItem(this.reconnectKey()) === '1'; } catch {}
+            this.reconnectPending = this.hasOwnedPresence() && (!navigator.onLine || this.state.can_reconnect || interrupted);
+            this.onOnline = () => this.refresh();
+            this.onOffline = () => {
+                this.connected = false;
+                this.rememberInterruption();
+                this.requestController?.abort();
+                this.error = 'Connessione assente. Riprenderò dal totale già registrato al ritorno online, senza contare il tempo scollegato.';
+            };
             this.onVisible = () => { if (!document.hidden) this.refresh(); };
             window.addEventListener('online', this.onOnline);
             window.addEventListener('offline', this.onOffline);
             document.addEventListener('visibilitychange', this.onVisible);
             this.syncLoginPrompt();
             this.schedule();
+            if (this.reconnectPending) this.refresh();
         },
         syncLoginPrompt() {
             this.$nextTick(() => {
@@ -50,7 +60,26 @@ export default function presenceControl(initial, stateUrl, updateUrl) {
             if (!this.stopped) this.timer = setTimeout(() => this.refresh(), this.state.heartbeat_seconds * 1000);
         },
         refresh() {
-            return this.act(this.deferPending ? 'defer' : (this.state.open && this.state.owned ? 'heartbeat' : null));
+            if (this.stopped || !navigator.onLine) return;
+            if (this.busy) {
+                this.refreshQueued = true;
+                return;
+            }
+            const action = this.hasOwnedPresence()
+                ? (this.reconnectPending || this.state.can_reconnect ? 'reconnect' : 'heartbeat')
+                : null;
+            return this.act(this.deferPending ? 'defer' : action);
+        },
+        hasOwnedPresence() {
+            return this.state.owned && this.state.session_id && (this.state.open || this.state.can_reconnect);
+        },
+        reconnectKey() {
+            return `presence-reconnect:${this.state.session_id}`;
+        },
+        rememberInterruption() {
+            this.reconnectPending = Boolean(this.hasOwnedPresence());
+            /** Keep a detected outage across page navigation without storing credentials or trusting client times. */
+            try { if (this.reconnectPending) sessionStorage.setItem(this.reconnectKey(), '1'); } catch {}
         },
         async act(action) {
             if (this.busy || this.stopped) return;
@@ -70,25 +99,36 @@ export default function presenceControl(initial, stateUrl, updateUrl) {
                 const response = await fetch(action ? updateUrl : stateUrl, options);
                 if ([401, 419].includes(response.status) || response.redirected) {
                     this.stopped = true;
-                    throw new Error('Sessione scaduta. Accedi nuovamente per confermare la disponibilità.');
+                    this.connected = false;
+                    this.error = 'Sessione scaduta. Accedi nuovamente per confermare la disponibilità.';
+                    return;
                 }
                 const data = await response.json();
+                if (this.stopped || this.requestController !== controller) return;
                 if (!response.ok) throw new Error(Object.values(data.errors || {}).flat()[0] || 'Impossibile verificare la disponibilità. Riprova.');
+                try { sessionStorage.removeItem(this.reconnectKey()); } catch {}
                 this.state = data;
+                this.reconnectPending = false;
                 if (action === 'defer') this.deferPending = false;
                 this.syncLoginPrompt();
                 this.connected = true;
                 this.error = '';
             } catch (error) {
-                if (!this.stopped || this.requestController === controller) {
+                if (!this.stopped && this.requestController === controller) {
                     this.connected = false;
+                    this.rememberInterruption();
                     this.error = error.name === 'AbortError' ? 'Collegamento da verificare. Riprovo automaticamente.' : error.message;
                 }
             } finally {
                 clearTimeout(timeout);
                 this.busy = false;
                 if (this.requestController === controller) this.requestController = null;
-                this.schedule();
+                if (this.refreshQueued && !this.stopped && navigator.onLine) {
+                    this.refreshQueued = false;
+                    this.refresh();
+                } else {
+                    this.schedule();
+                }
             }
         },
         destroy() {

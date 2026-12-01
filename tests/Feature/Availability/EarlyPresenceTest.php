@@ -107,19 +107,19 @@ class EarlyPresenceTest extends TestCase
         $this->assertSame(['available' => 180, 'paused' => 0, 'within' => 60, 'extra' => 120], $session->durations());
     }
 
-    public function test_disconnection_stops_early_time_at_the_last_signal_and_needs_a_new_confirmation(): void
+    public function test_disconnection_preserves_early_time_and_recovers_without_a_new_confirmation(): void
     {
         $slot = $this->slot();
         $session = $this->startEarly($slot);
         $this->act($session, 'heartbeat', '08:01:00');
         $this->act($session, 'heartbeat', '08:04:00');
-        $this->assertSame('connection_lost', $session->end_reason);
+        $this->assertNull($session->end_reason);
         $this->assertSame(['available' => 60, 'paused' => 0, 'within' => 0, 'extra' => 60], $session->durations());
-        $this->assertTrue(app(PresenceSummary::class)->personal($this->operator, $this->connection)['can_start_early']);
+        $this->assertFalse(app(PresenceSummary::class)->personal($this->operator, $this->connection)['can_start_early']);
         $new = $this->startEarly($slot);
-        $this->assertNotSame($session->id, $new->id);
-        $this->assertSame(0, $new->durations()['available']);
-        $this->assertSame('08:04', UserPresenceSession::localTime($new->started_at)->format('H:i'));
+        $this->assertSame($session->id, $new->id);
+        $this->assertSame(60, $new->durations()['available']);
+        $this->assertSame('08:00', UserPresenceSession::localTime($new->started_at)->format('H:i'));
     }
 
     public function test_foreign_past_tomorrow_and_later_slots_cannot_be_used_to_forge_early_availability(): void

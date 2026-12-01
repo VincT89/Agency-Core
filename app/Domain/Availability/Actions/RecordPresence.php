@@ -19,7 +19,14 @@ final class RecordPresence
             $now = CarbonImmutable::now();
             $session = UserPresenceSession::where('active_user_id', $owner->id)->first();
             if ($session) {
-                $this->settle($session, $now->timestamp);
+                if ($action === 'reconnect' && $session->id === $sessionId && $now->timestamp > $session->last_seen_at) {
+                    $this->requireConnection($session, $connectionHash);
+                    $this->updateDeadline($session);
+                    /** Close a known outage before settling the slot boundary, which would otherwise confirm its unseen final seconds. */
+                    $this->close($session, min($session->last_seen_at, $session->extension_deadline_at), 'connection_lost');
+                } else {
+                    $this->settle($session, $now->timestamp);
+                }
             }
 
             if (in_array($action, ['start', 'start_early'], true)) {
@@ -53,9 +60,34 @@ final class RecordPresence
                 return;
             }
 
+            if (in_array($action, ['heartbeat', 'reconnect', 'finish'], true) && (! $session || $session->ended_at !== null)) {
+                /** Only the latest presence can return, so old tabs cannot revive a superseded or corrected record. */
+                $session = UserPresenceSession::where('user_id', $owner->id)->whereDate('date', $now->toDateString())
+                    ->orderByDesc('started_at')->latest('id')->first();
+            }
+            if ($session && $session->id === $sessionId && $action === 'finish' && $session->end_reason === 'connection_lost') {
+                $session->update(['end_reason' => 'manual']);
+                return;
+            }
+            if ($session && $session->id === $sessionId && in_array($action, ['heartbeat', 'reconnect'], true)) {
+                if ($session->canReconnectAt($now->timestamp)) {
+                    $this->requireConnection($session, $connectionHash);
+                    $this->updateDeadline($session);
+                    if ($now->timestamp < $session->extension_deadline_at) {
+                        $state = $now->timestamp >= $session->scheduled_end_at && $session->extra_confirmed_at === null
+                            ? 'awaiting_confirmation'
+                            : ($session->intervals()->latest('started_at')->latest('id')->value('kind') ?? 'available');
+                        $session->fill(['active_user_id' => $owner->id, 'ended_at' => null, 'end_reason' => null, 'last_seen_at' => $now->timestamp]);
+                        $this->transition($session, $state, $now->timestamp);
+                        $session->save();
+                        return;
+                    }
+                }
+            }
+
             /** A delayed request from another tab must never renew or close a newly started session. */
             if (! $session || $session->id !== $sessionId || $session->ended_at !== null) {
-                if (in_array($action, ['heartbeat', 'finish'], true)) {
+                if (in_array($action, ['heartbeat', 'reconnect', 'finish'], true)) {
                     return;
                 }
                 throw ValidationException::withMessages(['presence' => 'La presenza è terminata. Conferma nuovamente la disponibilità.']);
@@ -89,12 +121,16 @@ final class RecordPresence
     {
         DB::transaction(function () use ($user, $connectionHash) {
             User::whereKey($user->id)->lockForUpdate()->firstOrFail();
-            $session = UserPresenceSession::where('active_user_id', $user->id)->where('connection_hash', $connectionHash)->first();
+            $session = UserPresenceSession::where('user_id', $user->id)->where('connection_hash', $connectionHash)
+                ->where(fn ($query) => $query->whereNotNull('active_user_id')->orWhere('end_reason', 'connection_lost'))
+                ->orderByDesc('started_at')->latest('id')->first();
             if ($session) {
                 $now = CarbonImmutable::now()->timestamp;
                 $this->settle($session, $now);
                 if ($session->ended_at === null) {
                     $this->close($session, $now, 'logout');
+                } elseif ($session->end_reason === 'connection_lost') {
+                    $session->update(['end_reason' => 'logout']);
                 }
             }
         }, 3);

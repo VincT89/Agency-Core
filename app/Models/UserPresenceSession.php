@@ -78,6 +78,16 @@ class UserPresenceSession extends Model
         return $now >= $this->extension_deadline_at ? $this->extension_deadline_at : null;
     }
 
+    public function canReconnectAt(int $now): bool
+    {
+        /** Only a network interruption is recoverable; explicit exits, corrections and a new slot remain final. */
+        return ($this->ended_at === null
+                ? $now >= $this->last_seen_at + self::DISCONNECT_SECONDS
+                : $this->end_reason === 'connection_lost')
+            && $now < $this->extension_deadline_at
+            && $this->date->isSameDay(self::localTime($now));
+    }
+
     public function durations(): array
     {
         $available = $pause = $within = 0;

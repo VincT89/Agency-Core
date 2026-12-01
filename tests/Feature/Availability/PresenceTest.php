@@ -164,7 +164,7 @@ class PresenceTest extends TestCase
         $this->assertSame(['available' => 120, 'paused' => 60, 'within' => 60, 'extra' => 60], $session->durations());
     }
 
-    public function test_missing_heartbeats_close_at_last_signal_and_returning_requires_a_new_confirmation(): void
+    public function test_missing_heartbeats_preserve_confirmed_time_and_returning_recovers_the_same_presence(): void
     {
         $slot = $this->slot();
         $session = $this->start($slot);
@@ -173,9 +173,11 @@ class PresenceTest extends TestCase
         $this->assertSame('disconnected', app(PresenceSummary::class)->personal($this->operator, $this->connection)['state']);
         $this->assertNull($session->fresh()->ended_at);
         $this->act($session, 'heartbeat', '09:04:00');
-        $this->assertSame(CarbonImmutable::parse('2026-11-02 09:01')->timestamp, $session->ended_at);
+        $this->assertNull($session->ended_at);
         $this->assertSame(60, $session->durations()['available']);
-        $this->assertTrue(app(PresenceSummary::class)->personal($this->operator, $this->connection)['can_start']);
+        $this->assertFalse(app(PresenceSummary::class)->personal($this->operator, $this->connection)['can_start']);
+        $this->assertSame($session->id, $this->start($slot)->id);
+        $this->record->execute($this->operator, $this->connection, 'finish', $session->id);
         $new = $this->start($slot);
         $this->assertNotSame($session->id, $new->id);
         $this->assertSame(0, $new->durations()['available']);

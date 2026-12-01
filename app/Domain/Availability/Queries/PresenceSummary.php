@@ -22,27 +22,40 @@ final class PresenceSummary
         $accessedAt = UserPresenceSession::localTime($loginAt);
         $slot = UserAvailability::where('user_id', $user->id)->currentOrNextAt($now)->first();
         $withinSlot = $slot !== null && $slot->starts_at <= $now->format('H:i:s');
-        $session = UserPresenceSession::where('user_id', $user->id)
+        $sessions = UserPresenceSession::where('user_id', $user->id)
             ->where(fn ($q) => $q->whereNotNull('active_user_id')->orWhereDate('date', $now->toDateString()))
-            ->with('intervals')->orderByDesc('started_at')->latest('id')->first();
+            ->with('intervals')->orderByDesc('started_at')->latest('id')->get();
+        $session = $sessions->first();
         $state = $session?->effectiveState($now->timestamp) ?? ($withinSlot ? 'expected' : 'outside');
         $open = in_array($state, ['available', 'paused', 'awaiting_confirmation'], true);
         $owned = $session && hash_equals($session->connection_hash, $connectionHash);
-        $metrics = $session?->durations() ?? ['available' => 0, 'paused' => 0, 'extra' => 0];
+        $canReconnect = $owned && $session->canReconnectAt($now->timestamp);
+        $metrics = ['available' => 0, 'paused' => 0, 'extra' => 0];
+        /** Match the team and daily history totals, summing seconds before rounding and retaining earlier sessions. */
+        foreach ($sessions as $dailySession) {
+            if ($dailySession->date->isSameDay($now)) {
+                $durations = $dailySession->durations();
+                foreach (array_keys($metrics) as $key) {
+                    $metrics[$key] += $durations[$key];
+                }
+            }
+        }
 
         return [
             'accessed' => $accessedAt?->isSameDay($now) ? $accessedAt->format('H:i') : null,
             /** A retained login must still ask on a new day, while today's answer survives navigation. */
-            'login_prompt' => $loginPrompt || (! $open && $promptAnsweredOn !== $now->toDateString()),
+            'login_prompt' => ! $canReconnect && ($loginPrompt || (! $open && $promptAnsweredOn !== $now->toDateString())),
             'show' => $slot !== null || $session !== null,
             'state' => $state, 'label' => UserPresenceSession::stateLabel($state),
             'session_id' => $session?->id, 'slot_id' => $slot?->id,
-            'slot' => $open && $session ? $this->range($session) : $slot?->timeRangeLabel(),
+            'slot' => ($open || $canReconnect) && $session ? $this->range($session) : $slot?->timeRangeLabel(),
             'started' => UserPresenceSession::localTime($session?->started_at)?->format('H:i'),
             'available' => UserPresenceSession::durationLabel($metrics['available']),
             'extra' => UserPresenceSession::durationLabel($metrics['extra']),
-            'open' => $open, 'owned' => (bool) $owned, 'can_start' => $withinSlot && ! $open,
-            'can_start_early' => $slot !== null && ! $withinSlot && ! $open,
+            'open' => $open, 'owned' => (bool) $owned, 'can_reconnect' => $canReconnect,
+            'has_presence_today' => $sessions->contains(fn ($dailySession) => $dailySession->date->isSameDay($now)),
+            'can_start' => $withinSlot && ! $open && ! $canReconnect,
+            'can_start_early' => $slot !== null && ! $withinSlot && ! $open && ! $canReconnect,
             'extra_confirmed' => $session?->extra_confirmed_at !== null,
             'heartbeat_seconds' => UserPresenceSession::HEARTBEAT_SECONDS,
         ];

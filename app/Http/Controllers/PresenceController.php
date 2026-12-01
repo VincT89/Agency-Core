@@ -21,7 +21,7 @@ class PresenceController extends Controller
     public function update(Request $request, RecordPresence $record, PresenceSummary $summary): JsonResponse
     {
         $data = $request->validate([
-            'action' => ['required', Rule::in(['start', 'start_early', 'heartbeat', 'pause', 'resume', 'extend', 'finish', 'defer'])],
+            'action' => ['required', Rule::in(['start', 'start_early', 'heartbeat', 'reconnect', 'pause', 'resume', 'extend', 'finish', 'defer'])],
             'availability_id' => ['nullable', 'required_if:action,start,start_early', 'integer', 'min:1'],
             'presence_id' => ['nullable', 'required_unless:action,start,start_early,defer', 'integer', 'min:1'],
         ]);
